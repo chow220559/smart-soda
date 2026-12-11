@@ -1205,7 +1205,709 @@
         <div id="clientTimeoutAlert" class="timer-alert hidden">
           Por el momento doña Olga no le ha respondido. Si gusta, puede visitar el local y llevar su producto. Muchas gracias, bendiciones.
         </div>
-      </div>
+      </div><script>
+  // =========================================================================
+  // SMART SODA - SCRIPT CONECTADO A SUPABASE (SIN on_conflict=id)
+  // =========================================================================
+  const SUPABASE_URL = "https://psmxbkatgoukodvvvhnd.supabase.co";
+  const SUPABASE_ANON_KEY = "sb_publishable_YyGWJvxgAe1SF6fIXMXyRw_nB5PxK5I";
+
+  const UNIT_PRICE = 20;
+  const DEFAULT_UNIT_COST = 14;
+  const FLAVORS = [
+    { code: "roja", label: "Pepsi Roja", cls: "bg-roja" },
+    { code: "negra", label: "Pepsi Negra", cls: "bg-negra" },
+    { code: "uva", label: "Uva", cls: "bg-uva" },
+    { code: "mirinda", label: "Mirinda", cls: "bg-mirinda" }
+  ];
+
+  const sb = (window.supabase && SUPABASE_URL.startsWith("https://") && !SUPABASE_URL.includes("TU-PROYECTO"))
+    ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY)
+    : null;
+
+  const state = {
+    role: null,
+    pendingRole: null,
+    pin: "",
+    pins: {
+      seller: localStorage.getItem("ss_pin_seller") || "1234",
+      admin: localStorage.getItem("ss_pin_admin") || "9999"
+    },
+    flavors: FLAVORS.map((f, i) => ({
+      id: i + 1,
+      codigo: f.code,
+      nombre: f.label,
+      precio_unitario: UNIT_PRICE,
+      costo_unitario: DEFAULT_UNIT_COST,
+      stock_disponible: 0,
+      vendidas_hoy: 0,
+      inversion_acumulada: 0
+    })),
+    clientes: [],
+    ventas: [],
+    pedidosWeb: [],
+    movimientos: [],
+    multiQty: { roja: 0, negra: 0, uva: 0, mirinda: 0 },
+    clientQty: { roja: 0, negra: 0, uva: 0, mirinda: 0 },
+    lastQuickSaleId: null,
+    timerId: null,
+    secondsLeft: 180
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const money = (n) => `C$ ${(Number(n) || 0).toLocaleString("es-NI", { maximumFractionDigits: 2 })}`;
+
+  function toast(msg) {
+    const el = $("toast");
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => el.classList.add("hidden"), 2600);
+  }
+
+  function setBadge(text, ok = true) {
+    const el = $("syncBadge");
+    if (!el) return;
+    el.innerHTML = `<i></i>${text}`;
+    el.style.color = ok ? "#176b40" : "#b42332";
+  }
+
+  async function syncFromSupabase() {
+    if (!sb) {
+      setBadge("Configura URL/Key", false);
+      render();
+      return;
+    }
+
+    setBadge("Sincronizando...", true);
+    try {
+      const [sRes, iRes, cRes, vRes, pRes, mRes] = await Promise.all([
+        sb.from("sabores").select("*").eq("activo", true).order("id", { ascending: true }),
+        sb.from("inventario_sabores").select("*"),
+        sb.from("clientes").select("*").order("id", { ascending: false }),
+        sb.from("ventas").select("*").order("creado_en", { ascending: false }),
+        sb.from("pedidos_web").select("*").order("creado_en", { ascending: false }),
+        sb.from("movimientos").select("*").order("creado_en", { ascending: false }).limit(100)
+      ]);
+
+      if (sRes.error) throw sRes.error;
+      if (iRes.error) throw iRes.error;
+
+      const invByFlavor = new Map((iRes.data || []).map(r => [Number(r.sabor_id), r]));
+      if (sRes.data && sRes.data.length) {
+        state.flavors = sRes.data.map(s => {
+          const inv = invByFlavor.get(Number(s.id)) || {};
+          return {
+            id: s.id,
+            codigo: s.codigo,
+            nombre: s.nombre,
+            precio_unitario: Number(s.precio_unitario ?? UNIT_PRICE),
+            costo_unitario: Number(s.costo_unitario ?? DEFAULT_UNIT_COST),
+            stock_disponible: Number(inv.stock_disponible ?? 0),
+            vendidas_hoy: Number(inv.vendidas_hoy ?? 0),
+            inversion_acumulada: Number(inv.inversion_acumulada ?? 0)
+          };
+        });
+      }
+
+      state.clientes = cRes.error ? [] : (cRes.data || []);
+      state.ventas = vRes.error ? [] : (vRes.data || []);
+      state.pedidosWeb = pRes.error ? [] : (pRes.data || []);
+      state.movimientos = mRes.error ? [] : (mRes.data || []);
+      setBadge("En línea", true);
+    } catch (e) {
+      console.error("Sync error:", e);
+      setBadge("Error Supabase", false);
+      toast("Revisa tablas y políticas en Supabase");
+    }
+    render();
+  }
+
+  async function addLog(tipo, descripcion, monto = 0) {
+    if (!sb) return;
+    const { error } = await sb.from("movimientos").insert([{
+      tipo,
+      descripcion,
+      monto: Number(monto) || 0
+    }]);
+    if (error) console.warn("Log error:", error.message);
+  }
+
+  // Usa consulta + insert o update directo (nunca upsert con on_conflict=id)
+  async function upsertCliente(nombre, deltaSaldo = 0, deltaBotellas = 0) {
+    if (!sb || !nombre || !nombre.trim()) return null;
+    const clean = nombre.trim();
+    const found = state.clientes.find(c => (c.nombre || "").toLowerCase() === clean.toLowerCase());
+
+    if (found) {
+      const { data, error } = await sb
+        .from("clientes")
+        .update({
+          saldo_pendiente: Math.max(0, Number(found.saldo_pendiente || 0) + Number(deltaSaldo || 0)),
+          botellas_pendientes: Math.max(0, Number(found.botellas_pendientes || 0) + Number(deltaBotellas || 0))
+        })
+        .eq("id", found.id)
+        .select()
+        .single();
+      if (error) throw error;
+      return data;
+    }
+
+    const { data, error } = await sb
+      .from("clientes")
+      .insert([{
+        nombre: clean,
+        saldo_pendiente: Math.max(0, Number(deltaSaldo || 0)),
+        botellas_pendientes: Math.max(0, Number(deltaBotellas || 0))
+      }])
+      .select()
+      .single();
+    if (error) throw error;
+    return data;
+  }
+
+  // Actualiza inventario_sabores por sabor_id mediante update
+  async function updateFlavorInventory(saborId, nextStock, nextSold, nextInv) {
+    if (!sb) return;
+    const payload = {
+      stock_disponible: Math.max(0, Number(nextStock) || 0),
+      vendidas_hoy: Math.max(0, Number(nextSold) || 0),
+      actualizado_en: new Date().toISOString()
+    };
+    if (typeof nextInv === "number") {
+      payload.inversion_acumulada = Math.max(0, Number(nextInv) || 0);
+    }
+
+    const { data, error } = await sb
+      .from("inventario_sabores")
+      .update(payload)
+      .eq("sabor_id", saborId)
+      .select();
+
+    if (error) throw error;
+
+    // Si aún no existía fila en inventario_sabores para ese sabor_id, la inserta
+    if (!data || !data.length) {
+      const { error: insErr } = await sb
+        .from("inventario_sabores")
+        .insert([{
+          sabor_id: saborId,
+          stock_disponible: payload.stock_disponible,
+          vendidas_hoy: payload.vendidas_hoy,
+          inversion_acumulada: payload.inversion_acumulada ?? 0,
+          actualizado_en: payload.actualizado_en
+        }]);
+      if (insErr) throw insErr;
+    }
+  }
+
+  async function saveSale({ itemsMap, clienteNombre = "", condicionPago = "contado", botellasPendientes = 0, quick = false }) {
+    const lines = Object.entries(itemsMap)
+      .map(([code, qty]) => ({ flavor: state.flavors.find(f => f.codigo === code), qty: parseInt(qty, 10) || 0 }))
+      .filter(x => x.flavor && x.qty > 0);
+
+    if (!lines.length) {
+      toast("Selecciona al menos 1 unidad");
+      return false;
+    }
+
+    const cleanName = (clienteNombre || "").trim();
+    const bottles = Math.max(0, parseInt(botellasPendientes, 10) || 0);
+    if ((condicionPago === "cobrar_tarde" || bottles > 0) && !cleanName) {
+      toast("Indica el nombre del cliente");
+      return false;
+    }
+
+    for (const { flavor, qty } of lines) {
+      if (qty > Number(flavor.stock_disponible || 0)) {
+        toast(`Sin suficiente stock de ${flavor.nombre}`);
+        return false;
+      }
+    }
+
+    if (!sb) {
+      toast("Conecta Supabase primero");
+      return false;
+    }
+
+    const totalUnidades = lines.reduce((s, x) => s + x.qty, 0);
+    const totalMonto = lines.reduce((s, x) => s + x.qty * Number(x.flavor.precio_unitario || UNIT_PRICE), 0);
+    const pagado = condicionPago === "contado";
+
+    try {
+      let clienteRow = null;
+      if (cleanName || !pagado || bottles > 0) {
+        clienteRow = await upsertCliente(cleanName || "Cliente mostrador", !pagado ? totalMonto : 0, bottles);
+      }
+
+      const { data: venta, error: vErr } = await sb
+        .from("ventas")
+        .insert([{
+          cliente_id: clienteRow ? clienteRow.id : null,
+          cliente_nombre: cleanName || (pagado ? "Venta rápida" : "Cliente"),
+          condicion_pago: condicionPago,
+          pagado,
+          botellas_pendientes: bottles,
+          total_unidades: totalUnidades,
+          total_monto: totalMonto
+        }])
+        .select()
+        .single();
+      if (vErr) throw vErr;
+
+      const detalle = lines.map(({ flavor, qty }) => {
+        const pu = Number(flavor.precio_unitario || UNIT_PRICE);
+        return {
+          venta_id: venta.id,
+          sabor_id: flavor.id,
+          cantidad: qty,
+          precio_unitario: pu,
+          subtotal: qty * pu
+        };
+      });
+
+      const { error: dErr } = await sb.from("detalle_ventas").insert(detalle);
+      if (dErr) throw dErr;
+
+      for (const { flavor, qty } of lines) {
+        await updateFlavorInventory(
+          flavor.id,
+          Number(flavor.stock_disponible || 0) - qty,
+          Number(flavor.vendidas_hoy || 0) + qty
+        );
+      }
+
+      if (quick) state.lastQuickSaleId = venta.id;
+      await addLog("venta", `Venta #${venta.id} (${totalUnidades} uds)${cleanName ? ` · ${cleanName}` : ""}`, totalMonto);
+      toast(`Venta registrada (${money(totalMonto)})`);
+      await syncFromSupabase();
+      return true;
+    } catch (e) {
+      console.error("Sale error:", e);
+      toast("Error al guardar venta");
+      return false;
+    }
+  }
+
+  function showView(id) {
+    ["viewLogin", "viewPin", "viewSeller", "viewAdmin", "viewClient"].forEach(v => {
+      if ($(v)) $(v).classList.toggle("hidden", v !== id);
+    });
+  }
+
+  function updateSessionUI() {
+    if ($("roleBadge")) {
+      const map = { seller: "Doña Olga · Vendedor", admin: "Administrador", client: "Cliente" };
+      $("roleBadge").textContent = state.role ? (map[state.role] || state.role) : "Sin sesión";
+    }
+    if ($("btnLogout")) $("btnLogout").classList.toggle("hidden", !state.role);
+  }
+
+  function renderPinDots(err = false) {
+    document.querySelectorAll("#pinDots .pin-dot").forEach((dot, idx) => {
+      dot.classList.toggle("filled", idx < state.pin.length);
+      dot.classList.toggle("error", err);
+    });
+  }
+
+  function onPinKey(k) {
+    if ($("pinError")) $("pinError").textContent = "";
+    if (k === "clear") { state.pin = ""; return renderPinDots(false); }
+    if (k === "back") { state.pin = state.pin.slice(0, -1); return renderPinDots(false); }
+    if (/^\d$/.test(k) && state.pin.length < 4) {
+      state.pin += k;
+      renderPinDots(false);
+    }
+    if (state.pin.length === 4) {
+      const targetPin = state.pendingRole === "admin" ? state.pins.admin : state.pins.seller;
+      if (state.pin === targetPin) {
+        state.role = state.pendingRole;
+        state.pendingRole = null;
+        state.pin = "";
+        updateSessionUI();
+        showView(state.role === "admin" ? "viewAdmin" : "viewSeller");
+        syncFromSupabase();
+      } else {
+        renderPinDots(true);
+        if ($("pinError")) $("pinError").textContent = "PIN incorrecto";
+        state.pin = "";
+        setTimeout(() => renderPinDots(false), 500);
+      }
+    }
+  }
+
+  function renderSteppers(boxId, qtyMap, onUpdate) {
+    const box = $(boxId);
+    if (!box) return;
+    box.innerHTML = "";
+    state.flavors.forEach(f => {
+      const row = document.createElement("div");
+      row.className = "stepper-row";
+      row.innerHTML = `
+        <div><strong>${f.nombre}</strong><div style="font-size:.78rem;color:#52657d">Stock: ${f.stock_disponible} · ${money(f.precio_unitario)}</div></div>
+        <div class="stepper-controls">
+          <button type="button" class="step-btn" data-d="-1">-</button>
+          <span class="step-val">${qtyMap[f.codigo] || 0}</span>
+          <button type="button" class="step-btn add" data-d="1">+</button>
+        </div>
+      `;
+      const valEl = row.querySelector(".step-val");
+      row.querySelector('[data-d="-1"]').onclick = () => {
+        qtyMap[f.codigo] = Math.max(0, (qtyMap[f.codigo] || 0) - 1);
+        valEl.textContent = qtyMap[f.codigo];
+        onUpdate();
+      };
+      row.querySelector('[data-d="1"]').onclick = () => {
+        qtyMap[f.codigo] = (qtyMap[f.codigo] || 0) + 1;
+        valEl.textContent = qtyMap[f.codigo];
+        onUpdate();
+      };
+      box.appendChild(row);
+    });
+    onUpdate();
+  }
+
+  function sumQty(qtyMap) {
+    let units = 0, amount = 0;
+    state.flavors.forEach(f => {
+      const q = parseInt(qtyMap[f.codigo], 10) || 0;
+      units += q;
+      amount += q * Number(f.precio_unitario || UNIT_PRICE);
+    });
+    return { units, amount };
+  }
+
+  function render() {
+    if ($("quickFlavorGrid")) {
+      $("quickFlavorGrid").innerHTML = "";
+      state.flavors.forEach(f => {
+        const meta = FLAVORS.find(x => x.code === f.codigo) || { cls: "bg-roja" };
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `quick-btn ${meta.cls}`;
+        btn.innerHTML = `<span class="plus">+1</span><span class="name">${f.nombre}</span><span class="stock-tag">Stock: ${f.stock_disponible}</span>`;
+        btn.onclick = () => saveSale({ itemsMap: { [f.codigo]: 1 }, condicionPago: "contado", quick: true });
+        $("quickFlavorGrid").appendChild(btn);
+      });
+    }
+
+    renderSteppers("multiSteppers", state.multiQty, () => {
+      const { units, amount } = sumQty(state.multiQty);
+      if ($("multiSummary")) $("multiSummary").textContent = `${units} uds · ${money(amount)}`;
+    });
+
+    renderSteppers("clientSteppers", state.clientQty, () => {
+      const { units, amount } = sumQty(state.clientQty);
+      if ($("clientOrderTotal")) $("clientOrderTotal").textContent = `${units} uds · ${money(amount)}`;
+    });
+
+    if ($("clientSuggestions")) {
+      $("clientSuggestions").innerHTML = state.clientes
+        .filter(c => c.nombre)
+        .map(c => `<option value="${c.nombre.replace(/"/g, "&quot;")}"></option>`)
+        .join("");
+    }
+
+    const today = new Date().toISOString().slice(0, 10);
+    const todaySales = state.ventas.filter(v => (v.creado_en || "").slice(0, 10) === today);
+    const cashToday = todaySales.filter(v => v.pagado || v.condicion_pago === "contado").reduce((s, v) => s + Number(v.total_monto || 0), 0);
+    const pendingToday = todaySales.filter(v => !v.pagado || v.condicion_pago === "cobrar_tarde").reduce((s, v) => s + Number(v.total_monto || 0), 0);
+    const soldToday = todaySales.reduce((s, v) => s + Number(v.total_unidades || 0), 0);
+
+    if ($("sCashToday")) $("sCashToday").textContent = money(cashToday);
+    if ($("sPendingToday")) $("sPendingToday").textContent = money(pendingToday);
+    if ($("sSoldToday")) $("sSoldToday").textContent = `${soldToday} uds`;
+
+    if ($("sellerPendingAccounts")) {
+      const openAcc = state.clientes.filter(c => Number(c.saldo_pendiente || 0) > 0 || Number(c.botellas_pendientes || 0) > 0);
+      $("sellerPendingAccounts").innerHTML = openAcc.length ? "" : "<p>Sin cuentas pendientes hoy.</p>";
+      openAcc.forEach(c => {
+        const div = document.createElement("div");
+        div.className = "account-item";
+        div.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><div><strong>${c.nombre}</strong> · Saldo: <strong>${money(c.saldo_pendiente)}</strong> · Botellas: <strong>${c.botellas_pendientes || 0}</strong></div><button type="button" class="btn btn-green btn-sm">Saldar</button></div>`;
+        div.querySelector("button").onclick = async () => {
+          if (!sb) return;
+          const { error } = await sb.from("clientes").update({ saldo_pendiente: 0, botellas_pendientes: 0 }).eq("id", c.id);
+          if (error) return toast("Error al saldar");
+          await addLog("cobro", `Cuenta saldada de ${c.nombre}`, c.saldo_pendiente);
+          syncFromSupabase();
+        };
+        $("sellerPendingAccounts").appendChild(div);
+      });
+    }
+
+    if ($("sellerWebOrdersList")) {
+      const pendingOrders = state.pedidosWeb.filter(p => p.estado === "pendiente");
+      $("sellerWebOrdersList").innerHTML = pendingOrders.length ? "" : "<p>No hay pedidos web pendientes.</p>";
+      pendingOrders.forEach(p => {
+        const row = document.createElement("div");
+        row.className = "row-line";
+        row.innerHTML = `<div><strong>${p.cliente_nombre}</strong> · ${p.total_unidades} uds · ${money(p.total_monto)}</div><div style="display:flex;gap:8px"><button type="button" class="btn btn-green btn-sm" data-s="aprobado">Aprobar</button><button type="button" class="btn btn-red btn-sm" data-s="rechazado">Rechazar</button></div>`;
+        row.querySelectorAll("button").forEach(b => {
+          b.onclick = async () => {
+            const { error } = await sb.from("pedidos_web").update({ estado: b.dataset.s }).eq("id", p.id);
+            if (error) return toast("Error al actualizar pedido");
+            syncFromSupabase();
+          };
+        });
+        $("sellerWebOrdersList").appendChild(row);
+      });
+    }
+
+    const totalSales = state.ventas.reduce((s, v) => s + Number(v.total_monto || 0), 0);
+    const cashCollected = state.ventas.filter(v => v.pagado || v.condicion_pago === "contado").reduce((s, v) => s + Number(v.total_monto || 0), 0);
+    const pendingMoney = state.clientes.reduce((s, c) => s + Number(c.saldo_pendiente || 0), 0);
+    const pendingBottles = state.clientes.reduce((s, c) => s + Number(c.botellas_pendientes || 0), 0);
+    const stockUnits = state.flavors.reduce((s, f) => s + Number(f.stock_disponible || 0), 0);
+    const stockValue = state.flavors.reduce((s, f) => s + Number(f.stock_disponible || 0) * Number(f.precio_unitario || UNIT_PRICE), 0);
+    const investment = state.flavors.reduce((s, f) => s + Number(f.inversion_acumulada || 0), 0);
+    const netProfit = totalSales - investment;
+    const margin = totalSales > 0 ? Math.round((netProfit / totalSales) * 100) : 0;
+
+    if ($("aTotalSales")) $("aTotalSales").textContent = money(totalSales);
+    if ($("aInvestment")) $("aInvestment").textContent = money(investment);
+    if ($("aNetProfit")) $("aNetProfit").textContent = money(netProfit);
+    if ($("aCashCollected")) $("aCashCollected").textContent = money(cashCollected);
+    if ($("aPendingMoney")) $("aPendingMoney").textContent = money(pendingMoney);
+    if ($("aMargin")) $("aMargin").textContent = `${margin}%`;
+    if ($("aStockUnits")) $("aStockUnits").textContent = `${stockUnits} uds`;
+    if ($("aStockValue")) $("aStockValue").textContent = money(stockValue);
+    if ($("aPendingBottles")) $("aPendingBottles").textContent = `${pendingBottles}`;
+    if ($("aProjectedSavings")) $("aProjectedSavings").textContent = money(totalSales + stockValue - investment);
+
+    if ($("adminInventoryList")) {
+      $("adminInventoryList").innerHTML = state.flavors
+        .map(f => `<div class="row-line"><strong>${f.nombre}</strong><span>Stock: <strong>${f.stock_disponible} uds</strong> · Vendidas hoy: <strong>${f.vendidas_hoy} uds</strong></span></div>`)
+        .join("");
+    }
+
+    if ($("adminMovementsLog")) {
+      $("adminMovementsLog").innerHTML = state.movimientos.length
+        ? state.movimientos.map(m => `<div class="log-entry"><strong>${m.tipo}</strong>: ${m.descripcion} · <strong>${money(m.monto)}</strong></div>`).join("")
+        : "Sin movimientos registrados.";
+    }
+  }
+
+  document.querySelectorAll(".role-btn").forEach(btn => {
+    btn.onclick = () => {
+      const r = btn.dataset.role;
+      if (r === "client") {
+        state.role = "client";
+        updateSessionUI();
+        showView("viewClient");
+        syncFromSupabase();
+      } else {
+        state.pendingRole = r;
+        state.pin = "";
+        if ($("pinTitle")) $("pinTitle").textContent = r === "admin" ? "PIN de Administrador" : "PIN de Doña Olga";
+        if ($("pinError")) $("pinError").textContent = "";
+        renderPinDots(false);
+        showView("viewPin");
+      }
+    };
+  });
+
+  if ($("keypad")) {
+    $("keypad").onclick = (e) => {
+      const k = e.target.closest("[data-key]");
+      if (k) onPinKey(k.dataset.key);
+    };
+  }
+  if ($("btnPinBack")) $("btnPinBack").onclick = () => showView("viewLogin");
+  if ($("btnLogout")) $("btnLogout").onclick = () => { state.role = null; updateSessionUI(); showView("viewLogin"); };
+  if ($("btnRefreshAll")) $("btnRefreshAll").onclick = () => syncFromSupabase();
+  if ($("btnToggleMulti")) $("btnToggleMulti").onclick = () => $("multiSaleCard")?.classList.toggle("hidden");
+  if ($("btnCloseMulti")) $("btnCloseMulti").onclick = () => $("multiSaleCard")?.classList.add("hidden");
+
+  if ($("btnSaveMultiSale")) {
+    $("btnSaveMultiSale").onclick = async () => {
+      const ok = await saveSale({
+        itemsMap: state.multiQty,
+        clienteNombre: $("multiClientName")?.value || "",
+        condicionPago: $("multiPaymentCond")?.value || "contado",
+        botellasPendientes: $("multiPendingBottles")?.value || 0
+      });
+      if (ok) {
+        state.multiQty = { roja: 0, negra: 0, uva: 0, mirinda: 0 };
+        if ($("multiClientName")) $("multiClientName").value = "";
+        if ($("multiPendingBottles")) $("multiPendingBottles").value = "0";
+        $("multiSaleCard")?.classList.add("hidden");
+        render();
+      }
+    };
+  }
+
+  if ($("btnUndoQuick")) {
+    $("btnUndoQuick").onclick = async () => {
+      if (!sb || !state.lastQuickSaleId) return toast("No hay venta rápida reciente para deshacer");
+      try {
+        const id = state.lastQuickSaleId;
+        const { data: det } = await sb.from("detalle_ventas").select("*").eq("venta_id", id);
+        for (const d of (det || [])) {
+          const f = state.flavors.find(x => Number(x.id) === Number(d.sabor_id));
+          if (f) {
+            await updateFlavorInventory(
+              f.id,
+              Number(f.stock_disponible || 0) + Number(d.cantidad || 0),
+              Math.max(0, Number(f.vendidas_hoy || 0) - Number(d.cantidad || 0))
+            );
+          }
+        }
+        await sb.from("detalle_ventas").delete().eq("venta_id", id);
+        await sb.from("ventas").delete().eq("id", id);
+        state.lastQuickSaleId = null;
+        await addLog("reversa", `Venta rápida #${id} deshecha`, 0);
+        toast("Venta rápida deshecha");
+        syncFromSupabase();
+      } catch (e) {
+        console.error(e);
+        toast("Error al deshacer");
+      }
+    };
+  }
+
+  document.querySelectorAll("[data-add-qty]").forEach(chip => {
+    chip.onclick = () => {
+      if (!$("stockQtyInput")) return;
+      $("stockQtyInput").value = (parseInt($("stockQtyInput").value, 10) || 0) + (parseInt(chip.dataset.addQty, 10) || 0);
+    };
+  });
+
+  if ($("btnAddStock")) {
+    $("btnAddStock").onclick = async () => {
+      if (!sb) return toast("Conecta Supabase primero");
+      const code = $("stockFlavorSelect")?.value;
+      const qty = parseInt($("stockQtyInput")?.value, 10) || 0;
+      const rawCost = parseFloat($("stockCostInput")?.value);
+      if (qty <= 0) return toast("Cantidad mayor a 0");
+      const f = state.flavors.find(x => x.codigo === code);
+      if (!f) return;
+      const cost = !isNaN(rawCost) && rawCost > 0 ? rawCost : qty * DEFAULT_UNIT_COST;
+
+      try {
+        await updateFlavorInventory(
+          f.id,
+          Number(f.stock_disponible || 0) + qty,
+          Number(f.vendidas_hoy || 0),
+          Number(f.inversion_acumulada || 0) + cost
+        );
+        await addLog("stock", `+${qty} uds ${f.nombre}`, cost);
+        $("stockQtyInput").value = "";
+        $("stockCostInput").value = "";
+        toast("Stock actualizado");
+        syncFromSupabase();
+      } catch (e) {
+        console.error(e);
+        toast("Error al agregar stock");
+      }
+    };
+  }
+
+  async function runCloseDay(reset) {
+    if (!sb) return toast("Conecta Supabase primero");
+    try {
+      for (const f of state.flavors) {
+        await updateFlavorInventory(
+          f.id,
+          reset ? 0 : Number(f.stock_disponible || 0),
+          0,
+          0
+        );
+      }
+      await addLog("cierre", reset ? "Cierre y stock en 0" : "Cierre conservando stock", 0);
+      toast("Día cerrado");
+      syncFromSupabase();
+    } catch (e) {
+      console.error(e);
+      toast("Error al cerrar el día");
+    }
+  }
+
+  if ($("btnCloseKeepStock")) $("btnCloseKeepStock").onclick = () => runCloseDay(false);
+  if ($("btnCloseResetStock")) $("btnCloseResetStock").onclick = () => runCloseDay(true);
+
+  if ($("btnSavePins")) {
+    $("btnSavePins").onclick = () => {
+      const s = ($("newSellerPin")?.value || "").trim();
+      const a = ($("newAdminPin")?.value || "").trim();
+      if (s && !/^\d{4}$/.test(s)) return toast("PIN vendedor: 4 dígitos");
+      if (a && !/^\d{4}$/.test(a)) return toast("PIN admin: 4 dígitos");
+      if (s) { state.pins.seller = s; localStorage.setItem("ss_pin_seller", s); }
+      if (a) { state.pins.admin = a; localStorage.setItem("ss_pin_admin", a); }
+      if ($("newSellerPin")) $("newSellerPin").value = "";
+      if ($("newAdminPin")) $("newAdminPin").value = "";
+      toast("PINes actualizados");
+    };
+  }
+
+  if ($("btnDownloadReport")) {
+    $("btnDownloadReport").onclick = () => {
+      const txt = [
+        "SMART SODA - REPORTE",
+        `Venta Total: ${$("aTotalSales")?.textContent || "C$ 0"}`,
+        `Inversión: ${$("aInvestment")?.textContent || "C$ 0"}`,
+        `Ganancia Neta: ${$("aNetProfit")?.textContent || "C$ 0"}`,
+        `Efectivo Cobrado: ${$("aCashCollected")?.textContent || "C$ 0"}`,
+        `Falta Llegar Dinero: ${$("aPendingMoney")?.textContent || "C$ 0"}`,
+        `Stock Disponible: ${$("aStockUnits")?.textContent || "0 uds"}`,
+        `Botellas Pendientes: ${$("aPendingBottles")?.textContent || "0"}`
+      ].join("\n");
+      const blob = new Blob([txt], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `reporte-smart-soda-${new Date().toISOString().slice(0, 10)}.txt`;
+      a.click();
+      URL.revokeObjectURL(url);
+    };
+  }
+
+  if ($("btnSendClientOrder")) {
+    $("btnSendClientOrder").onclick = async () => {
+      const name = ($("clientOrderName")?.value || "").trim();
+      const bottles = parseInt($("clientBottlesSelect")?.value, 10) || 0;
+      const payment = $("clientPaymentSelect")?.value || "contado";
+      const { units, amount } = sumQty(state.clientQty);
+      if (!name) return toast("Escribe tu nombre");
+      if (units <= 0) return toast("Elige al menos 1 unidad");
+      if (!sb) return toast("Conecta Supabase primero");
+
+      const { error } = await sb.from("pedidos_web").insert([{
+        cliente_nombre: name,
+        botellas_pendientes: bottles,
+        forma_pago: payment,
+        total_unidades: units,
+        total_monto: amount,
+        estado: "pendiente"
+      }]);
+      if (error) return toast("Error al enviar pedido");
+
+      state.clientQty = { roja: 0, negra: 0, uva: 0, mirinda: 0 };
+      if ($("clientOrderName")) $("clientOrderName").value = "";
+      render();
+      clearInterval(state.timerId);
+      state.secondsLeft = 180;
+      if ($("clientAlertBox")) $("clientAlertBox").classList.add("hidden");
+      state.timerId = setInterval(() => {
+        const m = String(Math.floor(state.secondsLeft / 60)).padStart(2, "0");
+        const s = String(state.secondsLeft % 60).padStart(2, "0");
+        if ($("clientCountdown")) $("clientCountdown").textContent = `${m}:${s}`;
+        if (state.secondsLeft <= 0) {
+          clearInterval(state.timerId);
+          if ($("clientAlertBox")) $("clientAlertBox").classList.remove("hidden");
+          return;
+        }
+        state.secondsLeft -= 1;
+      }, 1000);
+      toast("Pedido enviado");
+    };
+  }
+
+  updateSessionUI();
+  render();
+  syncFromSupabase();
+</script>
     </section>
 
   </div>
@@ -1214,1061 +1916,4 @@
   <div id="toast" class="toast hidden"></div>
 
   <script>
-    // =========================================================================
-    // CONFIGURACIÓN DE SUPABASE (rellena estos dos valores con los de tu proyecto)
-    // =========================================================================
-    const SUPABASE_URL = 'https://psmxbkatgoukodvvvhnd.supabase.co';
-    const SUPABASE_ANON_KEY = 'sb_publishable_YyGWJvxgAe1SF6fIXMXyRw_nB5PxK5I';
-    const SUPABASE_TABLE = 'smart_soda_state';
-    const SUPABASE_ROW_ID = 'main';
-
-    const STORAGE_KEY = 'smart_soda_interactive_single_v1';
-    const CHANNEL_NAME = 'smart_soda_interactive_channel_v1';
-    const UNIT_PRICE = 20;
-    const UNIT_COST = 14;
-    const RESPONSE_WINDOW_MS = 3 * 60 * 1000;
-    const FLAVORS = ['roja', 'negra', 'uva', 'mirinda'];
-    const FLAVOR_NAMES = {
-      roja: 'Pepsi Roja',
-      negra: 'Pepsi Negra',
-      uva: 'Uva',
-      mirinda: 'Mirinda'
-    };
-
-    const channel = ('BroadcastChannel' in window) ? new BroadcastChannel(CHANNEL_NAME) : null;
-
-    const hasSupabaseConfig =
-      SUPABASE_URL.startsWith('https://') &&
-      !SUPABASE_URL.includes('TU-PROYECTO') &&
-      SUPABASE_ANON_KEY.length > 20 &&
-      !SUPABASE_ANON_KEY.includes('TU_CLAVE_ANON');
-
-    const sb = (hasSupabaseConfig && window.supabase && typeof window.supabase.createClient === 'function')
-      ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY)
-      : null;
-
-    let isCloudConnected = false;
-    let isPushingCloud = false;
-    let pendingCloudRetry = false;
-    let lastAppliedCloudAt = 0;
-
-    function nowStr() {
-      return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    }
-
-    function normalizeKey(name) {
-      return name.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-    }
-
-    function emptyFlavors() {
-      return { roja: 0, negra: 0, uva: 0, mirinda: 0 };
-    }
-
-    async function hashPin(pin) {
-      const data = new TextEncoder().encode(pin);
-      const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-      return Array.from(new Uint8Array(hashBuffer))
-        .map(b => b.toString(16).padStart(2, '0'))
-        .join('');
-    }
-
-    function defaultState() {
-      return {
-        updatedAt: Date.now(),
-        pinHashes: { seller: null, admin: null },
-        stock: { roja: 24, negra: 24, uva: 24, mirinda: 24 },
-        soldToday: emptyFlavors(),
-        cashCollected: 0,
-        investmentToday: 1090,
-        accounts: {},
-        webOrders: [],
-        quickUndoStack: [],
-        logs: [`${nowStr()} — Sistema iniciado con 96 unidades (4 cajas) e inversión de C$ 1090.`]
-      };
-    }
-
-    function normalizeState(parsed) {
-      const base = defaultState();
-      if (!parsed || typeof parsed !== 'object') return base;
-      return {
-        ...base,
-        ...parsed,
-        updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
-        pinHashes: { ...base.pinHashes, ...(parsed.pinHashes || {}) },
-        stock: { ...base.stock, ...(parsed.stock || {}) },
-        soldToday: { ...base.soldToday, ...(parsed.soldToday || {}) },
-        accounts: parsed.accounts || {},
-        webOrders: Array.isArray(parsed.webOrders) ? parsed.webOrders : [],
-        quickUndoStack: Array.isArray(parsed.quickUndoStack) ? parsed.quickUndoStack : [],
-        logs: Array.isArray(parsed.logs) ? parsed.logs : base.logs
-      };
-    }
-
-    function loadLocalState() {
-      try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (!raw) return defaultState();
-        return normalizeState(JSON.parse(raw));
-      } catch (err) {
-        return defaultState();
-      }
-    }
-
-    function saveLocalState(nextState) {
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
-      } catch (err) {
-        // Ignorar si el almacenamiento local está lleno o bloqueado
-      }
-    }
-
-    function updateSyncIndicator(statusText, isOnline = true) {
-      const el = document.getElementById('syncStatusIndicator');
-      if (!el) return;
-      el.innerHTML = `<i></i> ${statusText}`;
-      el.style.color = isOnline ? '#176b40' : '#92520a';
-      el.style.background = isOnline ? '#e9f8ef' : '#fff7e8';
-      el.style.borderColor = isOnline ? '#c9ecd6' : '#f4d08a';
-      const dot = el.querySelector('i');
-      if (dot) {
-        dot.style.background = isOnline ? '#22b56a' : '#e58a13';
-        dot.style.boxShadow = isOnline ? '0 0 0 4px #22b56a20' : '0 0 0 4px #e58a1320';
-      }
-    }
-
-    async function pushStateToCloud() {
-      if (!sb) {
-        updateSyncIndicator('Modo local (configura Supabase)', false);
-        return;
-      }
-      if (isPushingCloud) {
-        pendingCloudRetry = true;
-        return;
-      }
-      isPushingCloud = true;
-      try {
-        const payload = {
-          id: SUPABASE_ROW_ID,
-          datos: state,
-          updated_at: new Date(state.updatedAt || Date.now()).toISOString()
-        };
-        const { error } = await sb
-          .from(SUPABASE_TABLE)
-          .upsert(payload, { onConflict: 'id' });
-
-        if (error) throw error;
-        isCloudConnected = true;
-        updateSyncIndicator('En vivo · Supabase', true);
-      } catch (err) {
-        isCloudConnected = false;
-        pendingCloudRetry = true;
-        updateSyncIndicator('Sin conexión · Reintentando', false);
-      } finally {
-        isPushingCloud = false;
-        if (pendingCloudRetry && isCloudConnected) {
-          pendingCloudRetry = false;
-          pushStateToCloud();
-        }
-      }
-    }
-
-    async function pullInitialStateFromCloud() {
-      if (!sb) {
-        updateSyncIndicator('Modo local (configura Supabase)', false);
-        return;
-      }
-      try {
-        const { data, error } = await sb
-          .from(SUPABASE_TABLE)
-          .select('datos, updated_at')
-          .eq('id', SUPABASE_ROW_ID)
-          .maybeSingle();
-
-        if (error) throw error;
-        isCloudConnected = true;
-        updateSyncIndicator('En vivo · Supabase', true);
-
-        if (data && data.datos) {
-          const cloudState = normalizeState(data.datos);
-          const cloudTs = cloudState.updatedAt || Date.parse(data.updated_at || 0) || 0;
-          const localTs = state.updatedAt || 0;
-          if (cloudTs >= localTs) {
-            state = cloudState;
-            lastAppliedCloudAt = cloudTs;
-            saveLocalState(state);
-            renderAll();
-          } else {
-            await pushStateToCloud();
-          }
-        } else {
-          await pushStateToCloud();
-        }
-      } catch (err) {
-        isCloudConnected = false;
-        updateSyncIndicator('Modo local · Sin nube', false);
-      }
-    }
-
-    function subscribeToCloudRealtime() {
-      if (!sb) return;
-      sb.channel(`smart-soda-realtime-${SUPABASE_ROW_ID}`)
-        .on(
-          'postgres_changes',
-          {
-            event: '*',
-            schema: 'public',
-            table: SUPABASE_TABLE,
-            filter: `id=eq.${SUPABASE_ROW_ID}`
-          },
-          (payload) => {
-            const row = payload && payload.new ? payload.new : null;
-            if (!row || !row.datos) return;
-            const incoming = normalizeState(row.datos);
-            const incomingTs = incoming.updatedAt || Date.parse(row.updated_at || 0) || 0;
-            if (incomingTs > (state.updatedAt || 0) && incomingTs !== lastAppliedCloudAt) {
-              state = incoming;
-              lastAppliedCloudAt = incomingTs;
-              saveLocalState(state);
-              renderAll();
-            }
-          }
-        )
-        .subscribe((status) => {
-          if (status === 'SUBSCRIBED') {
-            isCloudConnected = true;
-            updateSyncIndicator('En vivo · Supabase', true);
-          } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-            isCloudConnected = false;
-            updateSyncIndicator('Reconectando tiempo real...', false);
-          }
-        });
-    }
-
-    window.addEventListener('online', () => {
-      if (sb) {
-        pullInitialStateFromCloud();
-        if (pendingCloudRetry) {
-          pendingCloudRetry = false;
-          pushStateToCloud();
-        }
-      }
-    });
-
-    let state = loadLocalState();
-    let trackedClientOrderId = null;
-    let pendingPinRole = null;
-    let pinBuffer = '';
-    let isSettingInitialPin = false;
-    let activeRole = 'login';
-    let msQty = emptyFlavors();
-    let cliQty = emptyFlavors();
-
-    function appendLog(msg) {
-      state.logs.unshift(`${nowStr()} — ${msg}`);
-      if (state.logs.length > 250) state.logs.pop();
-    }
-
-    function saveAndSync(broadcast = true) {
-      state.updatedAt = Date.now();
-      saveLocalState(state);
-      if (broadcast && channel) {
-        channel.postMessage({ type: 'SYNC_STATE' });
-      }
-      renderAll();
-      pushStateToCloud();
-    }
-
-    window.addEventListener('storage', (e) => {
-      if (e.key === STORAGE_KEY) {
-        state = loadLocalState();
-        renderAll();
-      }
-    });
-
-    if (channel) {
-      channel.onmessage = (ev) => {
-        if (ev.data && ev.data.type === 'SYNC_STATE') {
-          state = loadLocalState();
-          renderAll();
-        }
-      };
-    }
-
-    function showToast(msg) {
-      const el = document.getElementById('toast');
-      if (!el) return;
-      el.textContent = msg;
-      el.classList.remove('hidden');
-      clearTimeout(showToast._timer);
-      showToast._timer = setTimeout(() => el.classList.add('hidden'), 2400);
-    }
-
-    // --- PIN y navegación ---
-    function openPinScreen(role) {
-      pendingPinRole = role;
-      pinBuffer = '';
-      isSettingInitialPin = !state.pinHashes[role];
-      document.getElementById('pinError').textContent = '';
-      const roleLabel = role === 'admin' ? 'Administrador' : 'Doña Olga';
-      document.getElementById('pinTitle').textContent = isSettingInitialPin
-        ? `Configurar PIN — ${roleLabel}`
-        : `Acceso ${roleLabel}`;
-      document.getElementById('pinHint').textContent = isSettingInitialPin
-        ? 'Aún no hay PIN configurado. Digita un PIN privado de 4 dígitos para guardarlo:'
-        : 'Ingresa tu PIN de 4 dígitos';
-
-      ['viewLogin', 'viewSeller', 'viewAdmin', 'viewClient'].forEach(id =>
-        document.getElementById(id).classList.add('hidden')
-      );
-      document.getElementById('viewPin').classList.remove('hidden');
-      renderPinDots(false);
-    }
-
-    function renderPinDots(isError) {
-      const dots = document.querySelectorAll('#pinDots .pin-dot');
-      dots.forEach((dot, idx) => {
-        dot.classList.remove('filled', 'error');
-        if (isError) dot.classList.add('error');
-        else if (idx < pinBuffer.length) dot.classList.add('filled');
-      });
-    }
-
-    async function pressPin(digit) {
-      if (pinBuffer.length >= 4) return;
-      pinBuffer += digit;
-      document.getElementById('pinError').textContent = '';
-      renderPinDots(false);
-
-      if (pinBuffer.length === 4) {
-        const enteredHash = await hashPin(pinBuffer);
-
-        if (isSettingInitialPin) {
-          state.pinHashes[pendingPinRole] = enteredHash;
-          isSettingInitialPin = false;
-          appendLog(`PIN inicial configurado para ${pendingPinRole === 'admin' ? 'Administrador' : 'Doña Olga'}.`);
-          saveAndSync();
-          showToast('PIN guardado de forma privada');
-          setTimeout(() => enterRole(pendingPinRole), 140);
-          return;
-        }
-
-        if (enteredHash === state.pinHashes[pendingPinRole]) {
-          setTimeout(() => enterRole(pendingPinRole), 120);
-        } else {
-          renderPinDots(true);
-          document.getElementById('pinError').textContent = 'PIN incorrecto.';
-          setTimeout(() => {
-            pinBuffer = '';
-            renderPinDots(false);
-          }, 500);
-        }
-      }
-    }
-
-    function backspacePin() {
-      pinBuffer = pinBuffer.slice(0, -1);
-      renderPinDots(false);
-    }
-
-    function clearPin() {
-      pinBuffer = '';
-      document.getElementById('pinError').textContent = '';
-      renderPinDots(false);
-    }
-
-    async function saveNewPins() {
-      const sPin = document.getElementById('cfgSellerPin').value.trim();
-      const aPin = document.getElementById('cfgAdminPin').value.trim();
-      let updated = false;
-
-      if (sPin) {
-        if (!/^\d{4}$/.test(sPin)) {
-          showToast('El PIN de Vendedor debe tener 4 dígitos');
-          return;
-        }
-        state.pinHashes.seller = await hashPin(sPin);
-        document.getElementById('cfgSellerPin').value = '';
-        updated = true;
-      }
-
-      if (aPin) {
-        if (!/^\d{4}$/.test(aPin)) {
-          showToast('El PIN de Admin debe tener 4 dígitos');
-          return;
-        }
-        state.pinHashes.admin = await hashPin(aPin);
-        document.getElementById('cfgAdminPin').value = '';
-        updated = true;
-      }
-
-      if (!updated) {
-        showToast('Escribe al menos un PIN de 4 dígitos');
-        return;
-      }
-
-      appendLog('PINes de acceso actualizados.');
-      saveAndSync();
-      showToast('PINes guardados');
-    }
-
-    function enterRole(role) {
-      activeRole = role;
-      ['viewLogin', 'viewPin', 'viewSeller', 'viewAdmin', 'viewClient'].forEach(id =>
-        document.getElementById(id).classList.add('hidden')
-      );
-      document.getElementById('btnLogout').classList.remove('hidden');
-      const badge = document.getElementById('roleBadge');
-      if (role === 'seller') {
-        document.getElementById('viewSeller').classList.remove('hidden');
-        badge.textContent = 'Doña Olga';
-      } else if (role === 'admin') {
-        document.getElementById('viewAdmin').classList.remove('hidden');
-        badge.textContent = 'Administrador';
-      } else if (role === 'client') {
-        document.getElementById('viewClient').classList.remove('hidden');
-        badge.textContent = 'Cliente';
-      }
-      renderAll();
-    }
-
-    function logout() {
-      activeRole = 'login';
-      pendingPinRole = null;
-      pinBuffer = '';
-      isSettingInitialPin = false;
-      ['viewPin', 'viewSeller', 'viewAdmin', 'viewClient'].forEach(id =>
-        document.getElementById(id).classList.add('hidden')
-      );
-      document.getElementById('btnLogout').classList.add('hidden');
-      document.getElementById('roleBadge').textContent = '';
-      document.getElementById('viewLogin').classList.remove('hidden');
-    }
-
-    // --- Operaciones del vendedor ---
-    function quickSale(flavor) {
-      if (state.stock[flavor] <= 0) {
-        showToast(`Sin stock de ${FLAVOR_NAMES[flavor]}`);
-        return;
-      }
-      state.stock[flavor] -= 1;
-      state.soldToday[flavor] += 1;
-      state.cashCollected += UNIT_PRICE;
-      state.quickUndoStack.push(flavor);
-      appendLog(`Venta rápida: +1 ${FLAVOR_NAMES[flavor]} (C$ ${UNIT_PRICE} contado).`);
-      saveAndSync();
-      showToast(`+1 ${FLAVOR_NAMES[flavor]}`);
-    }
-
-    function undoLastQuickSale() {
-      const lastFlavor = state.quickUndoStack.pop();
-      if (!lastFlavor) {
-        showToast('No hay venta rápida por deshacer');
-        return;
-      }
-      state.stock[lastFlavor] += 1;
-      state.soldToday[lastFlavor] = Math.max(0, state.soldToday[lastFlavor] - 1);
-      state.cashCollected = Math.max(0, state.cashCollected - UNIT_PRICE);
-      appendLog(`Deshecha venta rápida de +1 ${FLAVOR_NAMES[lastFlavor]}.`);
-      saveAndSync();
-      showToast(`Revertida +1 ${FLAVOR_NAMES[lastFlavor]}`);
-    }
-
-    function toggleMultiSaleForm() {
-      const card = document.getElementById('multiSaleCard');
-      card.classList.toggle('hidden');
-      if (!card.classList.contains('hidden')) {
-        msQty = emptyFlavors();
-        document.getElementById('msBottles').value = 0;
-        renderSteppers('msSteppers', msQty, 'changeMsQty');
-        updateMultiPreview();
-      }
-    }
-
-    function changeMsQty(flavor, delta) {
-      const next = Math.max(0, (msQty[flavor] || 0) + delta);
-      if (next > state.stock[flavor]) {
-        showToast(`Solo hay ${state.stock[flavor]} de ${FLAVOR_NAMES[flavor]}`);
-        return;
-      }
-      msQty[flavor] = next;
-      renderSteppers('msSteppers', msQty, 'changeMsQty');
-      updateMultiPreview();
-    }
-
-    function updateMultiPreview() {
-      const units = FLAVORS.reduce((s, f) => s + (msQty[f] || 0), 0);
-      const mode = document.getElementById('msPayMode').value;
-      document.getElementById('msPreviewText').textContent =
-        `${units} uds · C$ ${units * UNIT_PRICE} (${mode === 'cash' ? 'Contado' : 'Cobrar tarde'})`;
-    }
-
-    function fillAccountName(name) {
-      document.getElementById('msClientName').value = name;
-    }
-
-    function processSale({ clientName, items, bottles, payMode, origin }) {
-      const totalUnits = FLAVORS.reduce((sum, f) => sum + (items[f] || 0), 0);
-      if (totalUnits <= 0) return { ok: false, msg: 'Selecciona al menos 1 gaseosa' };
-
-      for (const f of FLAVORS) {
-        if ((items[f] || 0) > state.stock[f]) {
-          return { ok: false, msg: `Stock insuficiente de ${FLAVOR_NAMES[f]}` };
-        }
-      }
-
-      if ((payMode === 'later' || bottles > 0) && !clientName.trim()) {
-        return { ok: false, msg: 'Escribe el nombre del cliente para cobro tarde o botellas' };
-      }
-
-      FLAVORS.forEach(f => {
-        const q = items[f] || 0;
-        state.stock[f] -= q;
-        state.soldToday[f] += q;
-      });
-
-      const amount = totalUnits * UNIT_PRICE;
-      if (payMode === 'cash') state.cashCollected += amount;
-
-      if (payMode === 'later' || bottles > 0) {
-        const key = normalizeKey(clientName);
-        if (!state.accounts[key]) {
-          state.accounts[key] = {
-            name: clientName.trim(),
-            itemsDue: emptyFlavors(),
-            bottlesDue: 0,
-            debt: 0
-          };
-        }
-        FLAVORS.forEach(f => {
-          state.accounts[key].itemsDue[f] += (items[f] || 0);
-        });
-        state.accounts[key].bottlesDue += bottles;
-        if (payMode === 'later') {
-          state.accounts[key].debt += amount;
-        }
-      }
-
-      const desc = FLAVORS.filter(f => (items[f] || 0) > 0)
-        .map(f => `${items[f]}x ${FLAVOR_NAMES[f]}`)
-        .join(', ');
-      appendLog(
-        `${origin}: ${clientName.trim() || 'Mostrador'} — ${desc} (C$ ${amount}, ${
-          payMode === 'cash' ? 'Contado' : 'Cobrar tarde'
-        }, botellas: ${bottles}).`
-      );
-      return { ok: true };
-    }
-
-    function submitMultiSale() {
-      const clientName = document.getElementById('msClientName').value;
-      const payMode = document.getElementById('msPayMode').value;
-      const bottles = parseInt(document.getElementById('msBottles').value, 10) || 0;
-
-      const res = processSale({ clientName, items: { ...msQty }, bottles, payMode, origin: 'Venta múltiple' });
-      if (!res.ok) {
-        showToast(res.msg);
-        return;
-      }
-
-      document.getElementById('msClientName').value = '';
-      msQty = emptyFlavors();
-      document.getElementById('msBottles').value = 0;
-      document.getElementById('multiSaleCard').classList.add('hidden');
-      saveAndSync();
-      showToast('Venta guardada');
-    }
-
-    function collectMoneyFromAccount(key) {
-      const acc = state.accounts[key];
-      if (!acc) return;
-      const paid = acc.debt;
-      state.cashCollected += paid;
-      acc.debt = 0;
-      acc.itemsDue = emptyFlavors();
-      if (acc.bottlesDue <= 0) delete state.accounts[key];
-      appendLog(`Cobrado en tarde a ${acc.name}: C$ ${paid}.`);
-      saveAndSync();
-      showToast(`Cobrado C$ ${paid} a ${acc.name}`);
-    }
-
-    function receiveBottlesFromAccount(key) {
-      const acc = state.accounts[key];
-      if (!acc) return;
-      const received = acc.bottlesDue;
-      acc.bottlesDue = 0;
-      if (acc.debt <= 0) delete state.accounts[key];
-      appendLog(`Recibidas ${received} botellas pendientes de ${acc.name}.`);
-      saveAndSync();
-      showToast(`Recibidas ${received} botellas de ${acc.name}`);
-    }
-
-    function approveWebOrder(orderId) {
-      const idx = state.webOrders.findIndex(o => o.id === orderId);
-      if (idx === -1) return;
-      const ord = state.webOrders[idx];
-      const res = processSale({
-        clientName: ord.name,
-        items: ord.items,
-        bottles: ord.bottles,
-        payMode: ord.payMode,
-        origin: 'Pedido web aprobado'
-      });
-      if (!res.ok) {
-        showToast(res.msg);
-        return;
-      }
-      state.webOrders.splice(idx, 1);
-      saveAndSync();
-      showToast(`Pedido de ${ord.name} aprobado`);
-    }
-
-    function rejectWebOrder(orderId) {
-      const idx = state.webOrders.findIndex(o => o.id === orderId);
-      if (idx === -1) return;
-      const ord = state.webOrders[idx];
-      state.webOrders.splice(idx, 1);
-      appendLog(`Pedido web de ${ord.name} rechazado.`);
-      saveAndSync();
-      showToast(`Pedido de ${ord.name} rechazado`);
-    }
-
-    // --- Operaciones del administrador y exportación PDF ---
-    function adminAddStock() {
-      let addedUnits = 0;
-      const addedMap = {};
-      FLAVORS.forEach(f => {
-        const q = parseInt(document.getElementById(`adm-${f}`).value, 10) || 0;
-        state.stock[f] += q;
-        addedMap[f] = q;
-        addedUnits += q;
-        document.getElementById(`adm-${f}`).value = 0;
-      });
-
-      const customCost = parseFloat(document.getElementById('admCost').value) || 0;
-      document.getElementById('admCost').value = 0;
-
-      if (addedUnits === 0 && customCost === 0) {
-        showToast('Ingresa cantidades o inversión');
-        return;
-      }
-
-      const costAdded = customCost > 0 ? customCost : addedUnits * UNIT_COST;
-      state.investmentToday += costAdded;
-
-      const desc = FLAVORS.filter(f => addedMap[f] > 0)
-        .map(f => `${addedMap[f]}x ${FLAVOR_NAMES[f]}`)
-        .join(', ');
-      appendLog(`Admin sumó ${desc || 'capital'} (+${addedUnits} uds, inversión +C$ ${costAdded}).`);
-      saveAndSync();
-      showToast(`+${addedUnits} unidades agregadas`);
-    }
-
-    function closeDayPreserveStock() {
-      state.soldToday = emptyFlavors();
-      state.cashCollected = 0;
-      state.investmentToday = 0;
-      state.quickUndoStack = [];
-      appendLog('Cierre de día ejecutado: stock disponible y cuentas/botellas pendientes conservados.');
-      saveAndSync();
-      showToast('Día cerrado; stock conservado');
-    }
-
-    function resetInventoryZero() {
-      state.stock = emptyFlavors();
-      state.soldToday = emptyFlavors();
-      state.quickUndoStack = [];
-      appendLog('Inventario reiniciado a 0.');
-      saveAndSync();
-      showToast('Inventario reiniciado a 0');
-    }
-
-    function getFinancialSummary() {
-      const accKeys = Object.keys(state.accounts);
-      const pendingMoney = accKeys.reduce((sum, k) => sum + (state.accounts[k].debt || 0), 0);
-      const pendingBottles = accKeys.reduce((sum, k) => sum + (state.accounts[k].bottlesDue || 0), 0);
-      const soldUnitsToday = FLAVORS.reduce((sum, f) => sum + (state.soldToday[f] || 0), 0);
-      const totalStockUnits = FLAVORS.reduce((sum, f) => sum + (state.stock[f] || 0), 0);
-      const stockRetailValue = totalStockUnits * UNIT_PRICE;
-      const totalSalesDay = state.cashCollected + pendingMoney;
-      const costBasis = state.investmentToday > 0 ? state.investmentToday : soldUnitsToday * UNIT_COST;
-      const netProfit = totalSalesDay - costBasis;
-      const savingsProfit = totalSalesDay + stockRetailValue - costBasis;
-      const marginPct = totalSalesDay > 0 ? Math.round((netProfit / totalSalesDay) * 100) : 0;
-
-      return {
-        accKeys,
-        pendingMoney,
-        pendingBottles,
-        soldUnitsToday,
-        totalStockUnits,
-        stockRetailValue,
-        totalSalesDay,
-        costBasis,
-        netProfit,
-        savingsProfit,
-        marginPct
-      };
-    }
-
-    function exportFullMovementsPdf() {
-      const fin = getFinancialSummary();
-      const win = window.open('', '_blank', 'width=820,height=680');
-      if (!win) {
-        showToast('Permite ventanas emergentes para generar el PDF');
-        return;
-      }
-
-      const flavorRows = FLAVORS.map(f =>
-        `<tr>
-          <td style="padding:6px;border:1px solid #cbd5e1;">${FLAVOR_NAMES[f]}</td>
-          <td style="padding:6px;border:1px solid #cbd5e1;text-align:right;">${state.stock[f]}</td>
-          <td style="padding:6px;border:1px solid #cbd5e1;text-align:right;">${state.soldToday[f]}</td>
-          <td style="padding:6px;border:1px solid #cbd5e1;text-align:right;">C$ ${state.soldToday[f] * UNIT_PRICE}</td>
-        </tr>`
-      ).join('');
-
-      const logRows = state.logs.map(line =>
-        `<li style="margin-bottom:4px;">${line}</li>`
-      ).join('');
-
-      win.document.write(`
-        <!DOCTYPE html>
-        <html lang="es">
-        <head>
-          <meta charset="UTF-8" />
-          <title>Reporte Smart Soda — Movimientos y Finanzas</title>
-          <style>
-            body { font-family: system-ui, sans-serif; padding: 24px; color: #0f172a; }
-            h1 { color: #004B93; margin-bottom: 4px; }
-            .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 16px 0; }
-            .box { border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px; background: #f8fafc; }
-            .box small { display: block; color: #475569; font-weight: 700; }
-            .box strong { font-size: 1.15rem; }
-            table { width: 100%; border-collapse: collapse; margin: 14px 0; }
-            th { background: #004B93; color: #fff; padding: 7px; text-align: left; }
-          </style>
-        </head>
-        <body>
-          <h1>SMART SODA — Reporte de Movimientos y Números</h1>
-          <p style="color:#475569;font-size:0.85rem;">Generado: ${new Date().toLocaleString()}</p>
-          <div class="grid">
-            <div class="box"><small>Venta Total Día</small><strong>C$ ${fin.totalSalesDay}</strong></div>
-            <div class="box"><small>Efectivo Cobrado</small><strong>C$ ${state.cashCollected}</strong></div>
-            <div class="box"><small>Por Cobrar Tarde</small><strong>C$ ${fin.pendingMoney}</strong></div>
-            <div class="box"><small>Inversión / Costo</small><strong>C$ ${fin.costBasis}</strong></div>
-            <div class="box"><small>Ganancia Neta</small><strong>C$ ${fin.netProfit} (${fin.marginPct}%)</strong></div>
-            <div class="box"><small>Stock / Botellas Pend.</small><strong>${fin.totalStockUnits} uds · ${fin.pendingBottles} bot.</strong></div>
-          </div>
-          <h3>Inventario y Ventas por Sabor</h3>
-          <table>
-            <thead>
-              <tr><th>Sabor</th><th style="text-align:right;">Stock</th><th style="text-align:right;">Vendidas Hoy</th><th style="text-align:right;">Subtotal</th></tr>
-            </thead>
-            <tbody>${flavorRows}</tbody>
-          </table>
-          <h3>Historial de Movimientos</h3>
-          <ul style="padding-left:18px;font-size:0.85rem;">${logRows}</ul>
-          <script>window.onload = function() { window.print(); };<\/script>
-        </body>
-        </html>
-      `);
-      win.document.close();
-    }
-
-    // --- Temporizador de 3 minutos del cliente ---
-    function changeCliQty(flavor, delta) {
-      const next = Math.max(0, (cliQty[flavor] || 0) + delta);
-      if (next > state.stock[flavor]) {
-        showToast(`Solo quedan ${state.stock[flavor]} de ${FLAVOR_NAMES[flavor]}`);
-        return;
-      }
-      cliQty[flavor] = next;
-      renderSteppers('clientSteppers', cliQty, 'changeCliQty');
-      updateClientPreview();
-    }
-
-    function updateClientPreview() {
-      const units = FLAVORS.reduce((s, f) => s + (cliQty[f] || 0), 0);
-      const mode = document.getElementById('cPayMode').value;
-      document.getElementById('clientPreviewText').textContent =
-        `${units} uds · C$ ${units * UNIT_PRICE} (${mode === 'cash' ? 'Contado' : 'Cobrar tarde'})`;
-    }
-
-    function sendClientOrder() {
-      const name = document.getElementById('cName').value.trim();
-      const bottles = parseInt(document.getElementById('cBottles').value, 10) || 0;
-      const payMode = document.getElementById('cPayMode').value;
-      const totalUnits = FLAVORS.reduce((sum, f) => sum + (cliQty[f] || 0), 0);
-
-      if (!name || totalUnits <= 0) {
-        showToast('Ingresa tu nombre y al menos 1 gaseosa');
-        return;
-      }
-
-      for (const f of FLAVORS) {
-        if ((cliQty[f] || 0) > state.stock[f]) {
-          showToast(`Stock insuficiente de ${FLAVOR_NAMES[f]}`);
-          return;
-        }
-      }
-
-      const now = Date.now();
-      const order = {
-        id: now,
-        name,
-        items: { ...cliQty },
-        bottles,
-        payMode,
-        total: totalUnits * UNIT_PRICE,
-        createdAt: now,
-        expiresAt: now + RESPONSE_WINDOW_MS
-      };
-
-      state.webOrders.push(order);
-      trackedClientOrderId = order.id;
-      appendLog(`Pedido web enviado por ${name} (C$ ${order.total}, ${totalUnits} uds).`);
-      cliQty = emptyFlavors();
-      document.getElementById('cName').value = '';
-      document.getElementById('cBottles').value = '0';
-      renderSteppers('clientSteppers', cliQty, 'changeCliQty');
-      updateClientPreview();
-      saveAndSync();
-      showToast('Pedido enviado');
-    }
-
-    function updateClientTimerUI() {
-      const card = document.getElementById('clientReceiptCard');
-      if (!trackedClientOrderId) {
-        card.classList.add('hidden');
-        return;
-      }
-
-      card.classList.remove('hidden');
-      const ord = state.webOrders.find(o => o.id === trackedClientOrderId);
-      const countdownEl = document.getElementById('clientCountdown');
-      const noteEl = document.getElementById('clientWaitNote');
-      const alertEl = document.getElementById('clientTimeoutAlert');
-      const textEl = document.getElementById('clientReceiptText');
-
-      if (!ord) {
-        countdownEl.textContent = '¡ATENDIDO!';
-        countdownEl.style.color = 'var(--green)';
-        noteEl.textContent = 'Tu pedido ya fue procesado por el vendedor.';
-        alertEl.classList.add('hidden');
-        return;
-      }
-
-      const desc = FLAVORS.filter(f => (ord.items[f] || 0) > 0)
-        .map(f => `${ord.items[f]}x ${FLAVOR_NAMES[f]}`)
-        .join(', ');
-      textEl.textContent = `${ord.name}: ${desc} — Total C$ ${ord.total} (${
-        ord.payMode === 'cash' ? 'Contado' : 'Cobrar tarde'
-      }, botellas pend.: ${ord.bottles}).`;
-
-      const remainingSec = Math.max(0, Math.floor((ord.expiresAt - Date.now()) / 1000));
-      const mins = String(Math.floor(remainingSec / 60)).padStart(2, '0');
-      const secs = String(remainingSec % 60).padStart(2, '0');
-      countdownEl.textContent = `${mins}:${secs}`;
-
-      if (remainingSec <= 0) {
-        countdownEl.style.color = 'var(--red)';
-        noteEl.textContent = 'Por el momento doña Olga no le ha respondido. Si gusta, puede visitar el local y llevar su producto. Muchas gracias, bendiciones.';
-        alertEl.classList.remove('hidden');
-      } else {
-        countdownEl.style.color = 'var(--blue)';
-        noteEl.textContent = 'Esperando respuesta del vendedor...';
-        alertEl.classList.add('hidden');
-      }
-    }
-
-    setInterval(updateClientTimerUI, 1000);
-
-    // --- Renderizado ---
-    function renderSteppers(containerId, qtyMap, handlerName) {
-      const box = document.getElementById(containerId);
-      if (!box) return;
-      box.innerHTML = FLAVORS.map(f => `
-        <div class="stepper-row">
-          <div>
-            <strong>${FLAVOR_NAMES[f]}</strong>
-            <div style="font-size:0.75rem; color:var(--muted);">C$ ${UNIT_PRICE} · Stock: ${state.stock[f]}</div>
-          </div>
-          <div class="stepper-controls">
-            <button type="button" class="step-btn" onclick="${handlerName}('${f}', -1)">-</button>
-            <span class="step-val">${qtyMap[f] || 0}</span>
-            <button type="button" class="step-btn add" onclick="${handlerName}('${f}', 1)">+</button>
-          </div>
-        </div>
-      `).join('');
-    }
-
-    function renderAll() {
-      FLAVORS.forEach(f => {
-        const el = document.getElementById(`stk-${f}`);
-        if (el) el.textContent = `Stock: ${state.stock[f]}`;
-      });
-
-      const fin = getFinancialSummary();
-
-      document.getElementById('sCashToday').textContent = `C$ ${state.cashCollected}`;
-      document.getElementById('sPendingToday').textContent = `C$ ${fin.pendingMoney}`;
-      document.getElementById('sSoldToday').textContent = `${fin.soldUnitsToday} uds`;
-
-      document.getElementById('sFlavorSummary').innerHTML = FLAVORS.map(f => `
-        <div class="row-line">
-          <span><strong>${FLAVOR_NAMES[f]}</strong></span>
-          <span>Vendidas hoy: <strong>${state.soldToday[f]}</strong> · Quedan: <strong>${state.stock[f]}</strong></span>
-        </div>
-      `).join('');
-
-      document.getElementById('existingAccountChips').innerHTML = fin.accKeys.map(k =>
-        `<span class="chip" onclick="fillAccountName('${state.accounts[k].name.replace(/'/g, "\\'")}')">+ ${state.accounts[k].name}</span>`
-      ).join('');
-
-      const accBox = document.getElementById('sOpenAccountsList');
-      if (fin.accKeys.length === 0) {
-        accBox.innerHTML = `<p style="font-size:0.84rem; color:var(--muted);">No hay cuentas ni botellas pendientes.</p>`;
-      } else {
-        accBox.innerHTML = fin.accKeys.map(k => {
-          const a = state.accounts[k];
-          const itemsTxt = FLAVORS.filter(f => (a.itemsDue[f] || 0) > 0)
-            .map(f => `${a.itemsDue[f]}x ${FLAVOR_NAMES[f]}`).join(', ') || 'Ninguno';
-          return `
-            <div class="account-item">
-              <div style="display:flex; justify-content:space-between; align-items:center;">
-                <strong>${a.name}</strong>
-                <span style="color:var(--red); font-weight:800;">Debe: C$ ${a.debt}</span>
-              </div>
-              <div style="font-size:0.8rem; color:var(--muted); margin:4px 0;">
-                Productos: <strong>${itemsTxt}</strong> · Botellas pend.: <strong>${a.bottlesDue}</strong>
-              </div>
-              <div style="display:flex; gap:6px; margin-top:8px;">
-                ${a.debt > 0 ? `<button class="btn btn-green btn-sm" onclick="collectMoneyFromAccount('${k}')">Cobrar C$ ${a.debt}</button>` : ''}
-                ${a.bottlesDue > 0 ? `<button class="btn btn-blue btn-sm" onclick="receiveBottlesFromAccount('${k}')">Recibir ${a.bottlesDue} Botellas</button>` : ''}
-              </div>
-            </div>
-          `;
-        }).join('');
-      }
-
-      const webCard = document.getElementById('sellerWebOrdersCard');
-      const webList = document.getElementById('sellerWebOrdersList');
-      if (state.webOrders.length === 0) {
-        webCard.classList.add('hidden');
-      } else {
-        webCard.classList.remove('hidden');
-        webList.innerHTML = state.webOrders.map(o => {
-          const desc = FLAVORS.filter(f => (o.items[f] || 0) > 0)
-            .map(f => `${o.items[f]}x ${FLAVOR_NAMES[f]}`).join(', ');
-          const secLeft = Math.max(0, Math.floor((o.expiresAt - Date.now()) / 1000));
-          const mm = String(Math.floor(secLeft / 60)).padStart(2, '0');
-          const ss = String(secLeft % 60).padStart(2, '0');
-          return `
-            <div class="account-item">
-              <div style="display:flex; justify-content:space-between;">
-                <strong>${o.name}</strong>
-                <span style="font-weight:800; color:${secLeft === 0 ? 'var(--red)' : 'var(--blue)'};">${mm}:${ss}</span>
-              </div>
-              <div style="font-size:0.8rem; color:var(--muted); margin:3px 0;">
-                ${desc} — <strong>C$ ${o.total}</strong> (${o.payMode === 'cash' ? 'Contado' : 'Cobrar tarde'}) · Botellas: ${o.bottles}
-              </div>
-              <div style="display:flex; gap:6px; margin-top:8px;">
-                <button class="btn btn-green btn-sm" onclick="approveWebOrder(${o.id})">Aprobar</button>
-                <button class="btn btn-outline btn-sm" onclick="rejectWebOrder(${o.id})">Rechazar</button>
-              </div>
-            </div>
-          `;
-        }).join('');
-      }
-
-      document.getElementById('aTotalSales').textContent = `C$ ${fin.totalSalesDay}`;
-      document.getElementById('aInvestment').textContent = `C$ ${fin.costBasis}`;
-      document.getElementById('aNetProfit').textContent = `C$ ${fin.netProfit}`;
-      document.getElementById('aCashCollected').textContent = `C$ ${state.cashCollected}`;
-      document.getElementById('aPendingMoney').textContent = `C$ ${fin.pendingMoney}`;
-      document.getElementById('aMarginPct').textContent = `${fin.marginPct}%`;
-      document.getElementById('aTotalStockUnits').textContent = `${fin.totalStockUnits} uds`;
-      document.getElementById('aStockRetailValue').textContent = `C$ ${fin.stockRetailValue}`;
-      document.getElementById('aPendingBottles').textContent = `${fin.pendingBottles}`;
-      document.getElementById('aSavingsProfit').textContent = `C$ ${fin.savingsProfit}`;
-      document.getElementById('aSavingsProfit').style.color = fin.savingsProfit >= 0 ? 'var(--green)' : 'var(--red)';
-
-      document.getElementById('aStockVsSold').innerHTML = FLAVORS.map(f => `
-        <div class="row-line">
-          <span><strong>${FLAVOR_NAMES[f]}</strong></span>
-          <span>Stock: <strong>${state.stock[f]}</strong> · Vendidas hoy: <strong>${state.soldToday[f]}</strong> · Ingreso: <strong>C$ ${state.soldToday[f] * UNIT_PRICE}</strong></span>
-        </div>
-      `).join('');
-
-      document.getElementById('adminLogBox').innerHTML = state.logs
-        .map(line => `<div class="log-entry">${line}</div>`)
-        .join('');
-
-      renderSteppers('msSteppers', msQty, 'changeMsQty');
-      renderSteppers('clientSteppers', cliQty, 'changeCliQty');
-      updateMultiPreview();
-      updateClientPreview();
-      updateClientTimerUI();
-    }
-
-    renderAll();
-    pullInitialStateFromCloud();
-    subscribeToCloudRealtime();
-  </script>
-
-  <script>
-    (() => {
-      const iconMap = [
-        [/venta|caja|carrito|comprar/i, 'cart'], [/inventario|stock|producto|paquete|envase/i, 'box'],
-        [/reporte|estad[ií]stica|ganancia|resumen financiero|movimiento/i, 'chart'],
-        [/administrador|configuraci[oó]n|ajuste|pin|seguridad/i, 'settings'],
-        [/pedido|orden|solicitud/i, 'clipboard'], [/cliente|usuario|vendedor/i, 'user'],
-        [/proveedor|transporte|entrega/i, 'truck'], [/pago|cobro|efectivo|capital|inversi[oó]n|cuenta/i, 'credit'],
-        [/aviso|alerta|notificaci[oó]n/i, 'bell'], [/buscar|consulta|filtrar/i, 'search'],
-        [/pdf|exportar|descargar/i, 'download'], [/historial|registro|detalle|factura/i, 'file'],
-        [/cerrar sesi[oó]n|salir/i, 'log-out'], [/inicio|volver/i, 'home'],
-        [/botella|gaseosa|sabor|roja|negra|uva|mirinda|pepsi/i, 'bottle'],
-        [/imprimir/i, 'printer'], [/espera|tiempo|temporizador/i, 'clock'],
-        [/limpiar|eliminar|quitar|borrar/i, 'trash'], [/guardar|aceptar|confirmar|generar|actualizar/i, 'check'],
-        [/herramienta|mantenimiento/i, 'wrench']
-      ];
-      function svg(name, extra='') {
-        return `<svg class="ui-icon ${extra}" aria-hidden="true" focusable="false"><use href="#i-${name}"></use></svg>`;
-      }
-      function choose(text, fallback='file') {
-        for (const [re, name] of iconMap) if (re.test(text || '')) return name;
-        return fallback;
-      }
-      function addIcon(el, name, extra='') {
-        if (!el || el.querySelector(':scope > .ui-icon')) return;
-        el.insertAdjacentHTML('afterbegin', svg(name, extra));
-      }
-      function decorate(root=document) {
-        root.querySelectorAll('.card-title, .section-heading').forEach(el => addIcon(el, choose(el.textContent, 'file')));
-        root.querySelectorAll('.btn').forEach(el => {
-          const name = choose(el.textContent, 'check');
-          addIcon(el, name);
-        });
-        root.querySelectorAll('.quick-btn').forEach(el => {
-          if (!el.querySelector(':scope > .ui-icon')) el.insertAdjacentHTML('afterbegin', svg('bottle', 'ui-icon-lg'));
-        });
-        root.querySelectorAll('.stat-lbl').forEach(el => addIcon(el, choose(el.textContent, 'chart')));
-        root.querySelectorAll('#viewPin .key-btn').forEach(el => {
-          if (el.textContent.trim() === 'Limpiar') addIcon(el, 'trash');
-        });
-      }
-      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => decorate());
-      else decorate();
-      const observer = new MutationObserver(records => {
-        for (const record of records) for (const node of record.addedNodes) {
-          if (node.nodeType === 1) decorate(node);
-        }
-      });
-      observer.observe(document.body, { childList: true, subtree: true });
-    })();
-    //--m40-15
-    //--b2o-07
-  </script>
-
-</body>
-</html>
+    
