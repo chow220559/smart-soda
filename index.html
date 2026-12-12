@@ -1374,7 +1374,8 @@
       try {
         const payload = {
           id: SUPABASE_ROW_ID,
-          datos: state
+          datos: state,
+          updated_at: new Date().toISOString()
         };
         const { error } = await sb
           .from(SUPABASE_TABLE)
@@ -1382,18 +1383,18 @@
 
         if (error) throw error;
         isCloudConnected = true;
+        pendingCloudRetry = false;
         lastAppliedCloudAt = state.updatedAt || Date.now();
         updateSyncIndicator('En vivo · Supabase', true);
       } catch (err) {
         console.error('Error al guardar en Supabase:', err);
         isCloudConnected = false;
-        pendingCloudRetry = true;
-        updateSyncIndicator('Reintentando nube...', false);
+        updateSyncIndicator('Sin nube · Local', false);
       } finally {
         isPushingCloud = false;
-        if (pendingCloudRetry && navigator.onLine) {
+        if (pendingCloudRetry && isCloudConnected) {
           pendingCloudRetry = false;
-          setTimeout(() => pushStateToCloud(), 800);
+          pushStateToCloud();
         }
       }
     }
@@ -1414,7 +1415,7 @@
         isCloudConnected = true;
         updateSyncIndicator('En vivo · Supabase', true);
 
-        if (data && data.datos) {
+        if (data && data.datos && Object.keys(data.datos).length > 0) {
           const cloudState = normalizeState(data.datos);
           const cloudTs = cloudState.updatedAt || 0;
           const localTs = state.updatedAt || 0;
@@ -1449,7 +1450,7 @@
           },
           (payload) => {
             const row = payload && payload.new ? payload.new : null;
-            if (!row || !row.datos) return;
+            if (!row || !row.datos || Object.keys(row.datos).length === 0) return;
             const incoming = normalizeState(row.datos);
             const incomingTs = incoming.updatedAt || 0;
             if (incomingTs > (state.updatedAt || 0) && incomingTs !== lastAppliedCloudAt) {
@@ -1466,7 +1467,7 @@
             updateSyncIndicator('En vivo · Supabase', true);
           } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
             isCloudConnected = false;
-            updateSyncIndicator('Reconectando...', false);
+            updateSyncIndicator('Sin nube · Local', false);
           }
         });
     }
