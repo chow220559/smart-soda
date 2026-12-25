@@ -1284,6 +1284,9 @@
         accounts: {},
         webOrders: [],
         quickUndoStack: [],
+        ventas: [],
+        anuladas: [],
+        pedidos: [],
         logs: [`${nowStr()} — Sistema iniciado con 96 unidades (4 cajas) e inversión de C$ 1090.`]
       };
     }
@@ -1301,6 +1304,9 @@
         accounts: parsed.accounts || {},
         webOrders: Array.isArray(parsed.webOrders) ? parsed.webOrders : [],
         quickUndoStack: Array.isArray(parsed.quickUndoStack) ? parsed.quickUndoStack : [],
+        ventas: Array.isArray(parsed.ventas) ? parsed.ventas : [],
+        anuladas: Array.isArray(parsed.anuladas) ? parsed.anuladas : [],
+        pedidos: Array.isArray(parsed.pedidos) ? parsed.pedidos : [],
         logs: Array.isArray(parsed.logs) ? parsed.logs : base.logs
       };
     }
@@ -1462,6 +1468,36 @@
     let activeRole = 'login';
     let msQty = emptyFlavors();
     let cliQty = emptyFlavors();
+
+    // --- Registros que Supabase reparte en las tablas ---
+    function newUid() {
+      return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    }
+
+    function registrarVenta(sabor, cantidad, pago, cliente, origen) {
+      state.ventas.push({
+        uid: newUid(), fecha: new Date().toISOString(), cliente, sabor,
+        cantidad, monto: cantidad * UNIT_PRICE, pago, origen
+      });
+      // Se recortan solo las pagadas antiguas; en la tabla se conservan
+      const sobran = state.ventas.length - 500;
+      if (sobran > 0) {
+        let quitar = sobran;
+        state.ventas = state.ventas.filter(v => !(v.pago === 'contado' && quitar-- > 0));
+      }
+    }
+
+    function registrarPedido(order, estado) {
+      const uid = String(order.id);
+      state.pedidos = state.pedidos.filter(p => p.uid !== uid);
+      state.pedidos.push({
+        uid, fecha: new Date(order.createdAt).toISOString(), cliente: order.name,
+        items: order.items, botellas: order.bottles,
+        pago: order.payMode === 'cash' ? 'contado' : 'por_cobrar',
+        total: order.total, estado
+      });
+      if (state.pedidos.length > 200) state.pedidos.shift();
+    }
 
     function appendLog(msg) {
       state.logs.unshift(`${nowStr()} — ${msg}`);
@@ -1663,6 +1699,7 @@
       state.soldToday[flavor] += 1;
       state.cashCollected += UNIT_PRICE;
       state.quickUndoStack.push(flavor);
+      registrarVenta(flavor, 1, 'contado', null, 'rapida');
       appendLog(`Venta rápida: +1 ${FLAVOR_NAMES[flavor]} (C$ ${UNIT_PRICE} contado).`);
       saveAndSync();
       showToast(`+1 ${FLAVOR_NAMES[flavor]}`);
@@ -1677,6 +1714,14 @@
       state.stock[lastFlavor] += 1;
       state.soldToday[lastFlavor] = Math.max(0, state.soldToday[lastFlavor] - 1);
       state.cashCollected = Math.max(0, state.cashCollected - UNIT_PRICE);
+      for (let i = state.ventas.length - 1; i >= 0; i--) {
+        const v = state.ventas[i];
+        if (v.origen === 'rapida' && v.sabor === lastFlavor) {
+          state.ventas.splice(i, 1);
+          state.anuladas = [...state.anuladas, v.uid].slice(-100);
+          break;
+        }
+      }
       appendLog(`Deshecha venta rápida de +1 ${FLAVOR_NAMES[lastFlavor]}.`);
       saveAndSync();
       showToast(`Revertida +1 ${FLAVOR_NAMES[lastFlavor]}`);
@@ -1733,6 +1778,9 @@
         const q = items[f] || 0;
         state.stock[f] -= q;
         state.soldToday[f] += q;
+        if (q > 0) {
+          registrarVenta(f, q, payMode === 'cash' ? 'contado' : 'por_cobrar', clientName.trim() || null, origin);
+        }
       });
 
       const amount = totalUnits * UNIT_PRICE;
@@ -1792,6 +1840,9 @@
       if (!acc) return;
       const paid = acc.debt;
       state.cashCollected += paid;
+      state.ventas.forEach(v => {
+        if (v.pago === 'por_cobrar' && v.cliente && normalizeKey(v.cliente) === key) v.pago = 'contado';
+      });
       acc.debt = 0;
       acc.itemsDue = emptyFlavors();
       if (acc.bottlesDue <= 0) delete state.accounts[key];
@@ -1827,6 +1878,7 @@
         return;
       }
       state.webOrders.splice(idx, 1);
+      registrarPedido(ord, 'aprobado');
       saveAndSync();
       showToast(`Pedido de ${ord.name} aprobado`);
     }
@@ -1836,6 +1888,7 @@
       if (idx === -1) return;
       const ord = state.webOrders[idx];
       state.webOrders.splice(idx, 1);
+      registrarPedido(ord, 'rechazado');
       appendLog(`Pedido web de ${ord.name} rechazado.`);
       saveAndSync();
       showToast(`Pedido de ${ord.name} rechazado`);
@@ -2034,6 +2087,7 @@
       };
 
       state.webOrders.push(order);
+      registrarPedido(order, 'pendiente');
       trackedClientOrderId = order.id;
       appendLog(`Pedido web enviado por ${name} (C$ ${order.total}, ${totalUnits} uds).`);
       cliQty = emptyFlavors();
