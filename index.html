@@ -917,7 +917,7 @@
       <p id="pinHint" style="font-size:0.82rem; color:var(--muted);">Ingresa tu PIN de 4 dígitos</p>
 
       <div class="pin-dots" id="pinDots">
-        <span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span>
+        <span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span>
       </div>
 
       <div id="pinError" style="color:var(--red); font-size:0.82rem; font-weight:700; min-height:20px; margin-bottom:8px;"></div>
@@ -1039,6 +1039,12 @@
         <div class="card-title">Cuentas Abiertas y Botellas Pendientes</div>
         <div id="sOpenAccountsList"></div>
       </div>
+      <div class="card">
+        <div class="card-title">Seguridad — Cambiar mi PIN</div>
+        <label>Nuevo PIN (6 dígitos)</label>
+        <input type="password" id="cfgSellerPin" maxlength="6" inputmode="numeric" placeholder="••••••" />
+        <button class="btn btn-outline btn-sm" onclick="saveNewPins('cfgSellerPin')">Guardar nuevo PIN</button>
+      </div>
     </section>
 
     <!-- 4. ADMINISTRADOR -->
@@ -1140,18 +1146,10 @@
       </div>
 
       <div class="card">
-        <div class="card-title">Seguridad — Cambiar PINes</div>
-        <div class="stats-2">
-          <div>
-            <label>Nuevo PIN Vendedor (4 dígitos)</label>
-            <input type="password" id="cfgSellerPin" maxlength="4" inputmode="numeric" placeholder="••••" />
-          </div>
-          <div>
-            <label>Nuevo PIN Administrador (4 dígitos)</label>
-            <input type="password" id="cfgAdminPin" maxlength="4" inputmode="numeric" placeholder="••••" />
-          </div>
-        </div>
-        <button class="btn btn-outline btn-sm" onclick="saveNewPins()">Guardar Nuevos PINes</button>
+        <div class="card-title">Seguridad — Cambiar mi PIN</div>
+        <label>Nuevo PIN (6 dígitos)</label>
+        <input type="password" id="cfgAdminPin" maxlength="6" inputmode="numeric" placeholder="••••••" />
+        <button class="btn btn-outline btn-sm" onclick="saveNewPins('cfgAdminPin')">Guardar nuevo PIN</button>
       </div>
     </section>
 
@@ -1244,7 +1242,7 @@
       !SUPABASE_ANON_KEY.includes('TU_CLAVE_ANON');
 
     const sb = (hasSupabaseConfig && window.supabase && typeof window.supabase.createClient === 'function')
-      ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY)
+      ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { auth: { persistSession: false } })
       : null;
 
     let isCloudConnected = false;
@@ -1276,7 +1274,6 @@
     function defaultState() {
       return {
         updatedAt: 0,
-        pinHashes: { seller: null, admin: null },
         stock: { roja: 24, negra: 24, uva: 24, mirinda: 24 },
         soldToday: emptyFlavors(),
         cashCollected: 0,
@@ -1294,11 +1291,11 @@
     function normalizeState(parsed) {
       const base = defaultState();
       if (!parsed || typeof parsed !== 'object') return base;
+      delete parsed.pinHashes;
       return {
         ...base,
         ...parsed,
         updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
-        pinHashes: { ...base.pinHashes, ...(parsed.pinHashes || {}) },
         stock: { ...base.stock, ...(parsed.stock || {}) },
         soldToday: { ...base.soldToday, ...(parsed.soldToday || {}) },
         accounts: parsed.accounts || {},
@@ -1421,7 +1418,8 @@
 
     function subscribeToCloudRealtime() {
       if (!sb) return;
-      sb.channel(`smart-soda-realtime-${SUPABASE_ROW_ID}`)
+      if (realtimeChannel) sb.removeChannel(realtimeChannel);
+      realtimeChannel = sb.channel(`smart-soda-realtime-${SUPABASE_ROW_ID}`)
         .on(
           'postgres_changes',
           {
@@ -1455,7 +1453,7 @@
     }
 
     window.addEventListener('online', () => {
-      if (sb) {
+      if (sb && initialPullOk) {
         pullInitialStateFromCloud();
       }
     });
@@ -1515,7 +1513,7 @@
     }
 
     window.addEventListener('storage', (e) => {
-      if (e.key === STORAGE_KEY) {
+      if (e.key === STORAGE_KEY && initialPullOk) {
         state = loadLocalState();
         renderAll();
       }
@@ -1523,7 +1521,7 @@
 
     if (channel) {
       channel.onmessage = (ev) => {
-        if (ev.data && ev.data.type === 'SYNC_STATE') {
+        if (ev.data && ev.data.type === 'SYNC_STATE' && initialPullOk) {
           state = loadLocalState();
           renderAll();
         }
@@ -1540,26 +1538,17 @@
     }
 
     // --- PIN y navegación ---
-    // Un equipo sin datos propios debe leer la nube antes de entrar
-    function waitingForCloud() {
-      if (!sb || initialPullOk || localStorage.getItem(STORAGE_KEY)) return false;
-      showToast('Conectando con la base de datos, intenta de nuevo');
-      pullInitialStateFromCloud();
-      return true;
-    }
+    const CUENTAS = { seller: 'olga@smartsoda.app', admin: 'admin@smartsoda.app' };
+    let realtimeChannel = null;
+    let entrando = false;
+
     function openPinScreen(role) {
-      if (waitingForCloud()) return;
       pendingPinRole = role;
       pinBuffer = '';
-      isSettingInitialPin = !state.pinHashes[role];
       document.getElementById('pinError').textContent = '';
       const roleLabel = role === 'admin' ? 'Administrador' : 'Doña Olga';
-      document.getElementById('pinTitle').textContent = isSettingInitialPin
-        ? `Configurar PIN — ${roleLabel}`
-        : `Acceso ${roleLabel}`;
-      document.getElementById('pinHint').textContent = isSettingInitialPin
-        ? 'Aún no hay PIN configurado. Digita un PIN privado de 4 dígitos para guardarlo:'
-        : 'Ingresa tu PIN de 4 dígitos';
+      document.getElementById('pinTitle').textContent = `Acceso ${roleLabel}`;
+      document.getElementById('pinHint').textContent = 'Ingresa tu PIN de 6 dígitos';
 
       ['viewLogin', 'viewSeller', 'viewAdmin', 'viewClient'].forEach(id =>
         document.getElementById(id).classList.add('hidden')
@@ -1578,34 +1567,39 @@
     }
 
     async function pressPin(digit) {
-      if (pinBuffer.length >= 4) return;
+      if (entrando || pinBuffer.length >= 6) return;
       pinBuffer += digit;
-      document.getElementById('pinError').textContent = '';
+      const errorEl = document.getElementById('pinError');
+      errorEl.textContent = '';
       renderPinDots(false);
+      if (pinBuffer.length < 6) return;
 
-      if (pinBuffer.length === 4) {
-        const enteredHash = await hashPin(pinBuffer);
+      const role = pendingPinRole;
+      const fallo = (msg) => {
+        pinBuffer = '';
+        renderPinDots(false);
+        errorEl.textContent = msg;
+      };
+      if (!sb) return fallo('No se pudo cargar Supabase. Revisa tu internet.');
 
-        if (isSettingInitialPin) {
-          state.pinHashes[pendingPinRole] = enteredHash;
-          isSettingInitialPin = false;
-          appendLog(`PIN inicial configurado para ${pendingPinRole === 'admin' ? 'Administrador' : 'Doña Olga'}.`);
-          saveAndSync();
-          showToast('PIN guardado de forma privada');
-          setTimeout(() => enterRole(pendingPinRole), 140);
-          return;
+      entrando = true;
+      try {
+        const { error } = await sb.auth.signInWithPassword({ email: CUENTAS[role], password: pinBuffer });
+        if (error) return fallo(error.status === 400 ? 'PIN incorrecto.' : 'No se pudo entrar. Intenta de nuevo.');
+        state = loadLocalState();
+        initialPullOk = false;
+        await pullInitialStateFromCloud();
+        if (!initialPullOk) {
+          await sb.auth.signOut({ scope: 'local' });
+          return fallo('No se pudieron leer los datos.');
         }
-
-        if (enteredHash === state.pinHashes[pendingPinRole]) {
-          setTimeout(() => enterRole(pendingPinRole), 120);
-        } else {
-          renderPinDots(true);
-          document.getElementById('pinError').textContent = 'PIN incorrecto.';
-          setTimeout(() => {
-            pinBuffer = '';
-            renderPinDots(false);
-          }, 500);
-        }
+        subscribeToCloudRealtime();
+        pinBuffer = '';
+        enterRole(role);
+      } catch (err) {
+        fallo('Sin conexión. Intenta de nuevo.');
+      } finally {
+        entrando = false;
       }
     }
 
@@ -1620,43 +1614,23 @@
       renderPinDots(false);
     }
 
-    async function saveNewPins() {
-      const sPin = document.getElementById('cfgSellerPin').value.trim();
-      const aPin = document.getElementById('cfgAdminPin').value.trim();
-      let updated = false;
-
-      if (sPin) {
-        if (!/^\d{4}$/.test(sPin)) {
-          showToast('El PIN de Vendedor debe tener 4 dígitos');
-          return;
-        }
-        state.pinHashes.seller = await hashPin(sPin);
-        document.getElementById('cfgSellerPin').value = '';
-        updated = true;
-      }
-
-      if (aPin) {
-        if (!/^\d{4}$/.test(aPin)) {
-          showToast('El PIN de Admin debe tener 4 dígitos');
-          return;
-        }
-        state.pinHashes.admin = await hashPin(aPin);
-        document.getElementById('cfgAdminPin').value = '';
-        updated = true;
-      }
-
-      if (!updated) {
-        showToast('Escribe al menos un PIN de 4 dígitos');
+    async function saveNewPins(inputId) {
+      const input = document.getElementById(inputId);
+      const pin = input.value.trim();
+      if (!/^\d{6}$/.test(pin)) {
+        showToast('El PIN debe tener 6 dígitos');
         return;
       }
-
-      appendLog('PINes de acceso actualizados.');
-      saveAndSync();
-      showToast('PINes guardados');
+      const { error } = await sb.auth.updateUser({ password: pin });
+      if (error) {
+        showToast('No se pudo cambiar el PIN');
+        return;
+      }
+      input.value = '';
+      showToast('PIN cambiado');
     }
 
     function enterRole(role) {
-      if (waitingForCloud()) return;
       activeRole = role;
       ['viewLogin', 'viewPin', 'viewSeller', 'viewAdmin', 'viewClient'].forEach(id =>
         document.getElementById(id).classList.add('hidden')
@@ -1672,11 +1646,20 @@
       } else if (role === 'client') {
         document.getElementById('viewClient').classList.remove('hidden');
         badge.textContent = 'Cliente';
+        state = defaultState();
+        state.stock = emptyFlavors();
+        refrescarCliente();
       }
       renderAll();
     }
 
     function logout() {
+      if (sb && (activeRole === 'seller' || activeRole === 'admin' || pendingPinRole)) {
+        if (realtimeChannel) sb.removeChannel(realtimeChannel);
+        realtimeChannel = null;
+        initialPullOk = false;
+        sb.auth.signOut({ scope: 'local' });
+      }
       activeRole = 'login';
       pendingPinRole = null;
       pinBuffer = '';
@@ -2056,7 +2039,28 @@
         `${units} uds · C$ ${units * UNIT_PRICE} (${mode === 'cash' ? 'Contado' : 'Cobrar tarde'})`;
     }
 
-    function sendClientOrder() {
+    let pedidoCliente = null;
+    let enviando = false;
+
+    async function refrescarCliente() {
+      if (!sb) return;
+      const { data: stock, error } = await sb.rpc('ver_stock');
+      if (error) {
+        updateSyncIndicator('Sin conexión', false);
+        return;
+      }
+      updateSyncIndicator('En vivo · Supabase', true);
+      if (activeRole !== 'client') return;
+      state.stock = { ...emptyFlavors(), ...stock };
+      if (pedidoCliente && pedidoCliente.estado === 'pendiente') {
+        const { data: estado } = await sb.rpc('estado_pedido', { p_id: pedidoCliente.id });
+        if (estado) pedidoCliente.estado = estado;
+      }
+      state.webOrders = pedidoCliente && pedidoCliente.estado === 'pendiente' ? [pedidoCliente] : [];
+      renderAll();
+    }
+
+    async function sendClientOrder() {
       const name = document.getElementById('cName').value.replace(/[<>&"'`\\]/g, '').trim();
       const bottles = parseInt(document.getElementById('cBottles').value, 10) || 0;
       const payMode = document.getElementById('cPayMode').value;
@@ -2066,37 +2070,32 @@
         showToast('Ingresa tu nombre y al menos 1 gaseosa');
         return;
       }
-
-      for (const f of FLAVORS) {
-        if ((cliQty[f] || 0) > state.stock[f]) {
-          showToast(`Stock insuficiente de ${FLAVOR_NAMES[f]}`);
+      if (enviando || !sb) return;
+      enviando = true;
+      try {
+        const items = { ...cliQty };
+        const { data: id, error } = await sb.rpc('crear_pedido', {
+          p_nombre: name, p_items: items, p_botellas: bottles,
+          p_pago: payMode === 'cash' ? 'contado' : 'por_cobrar'
+        });
+        if (error) {
+          showToast('No se pudo enviar el pedido. Revisa las cantidades e intenta de nuevo');
           return;
         }
+        trackedClientOrderId = id;
+        pedidoCliente = {
+          id, name, items, bottles, payMode, total: totalUnits * UNIT_PRICE,
+          expiresAt: Date.now() + RESPONSE_WINDOW_MS, estado: 'pendiente'
+        };
+        state.webOrders = [pedidoCliente];
+        cliQty = emptyFlavors();
+        document.getElementById('cName').value = '';
+        document.getElementById('cBottles').value = '0';
+        renderAll();
+        showToast('Pedido enviado');
+      } finally {
+        enviando = false;
       }
-
-      const now = Date.now();
-      const order = {
-        id: now,
-        name,
-        items: { ...cliQty },
-        bottles,
-        payMode,
-        total: totalUnits * UNIT_PRICE,
-        createdAt: now,
-        expiresAt: now + RESPONSE_WINDOW_MS
-      };
-
-      state.webOrders.push(order);
-      registrarPedido(order, 'pendiente');
-      trackedClientOrderId = order.id;
-      appendLog(`Pedido web enviado por ${name} (C$ ${order.total}, ${totalUnits} uds).`);
-      cliQty = emptyFlavors();
-      document.getElementById('cName').value = '';
-      document.getElementById('cBottles').value = '0';
-      renderSteppers('clientSteppers', cliQty, 'changeCliQty');
-      updateClientPreview();
-      saveAndSync();
-      showToast('Pedido enviado');
     }
 
     function updateClientTimerUI() {
@@ -2114,9 +2113,10 @@
       const textEl = document.getElementById('clientReceiptText');
 
       if (!ord) {
-        countdownEl.textContent = '¡ATENDIDO!';
-        countdownEl.style.color = 'var(--green)';
-        noteEl.textContent = 'Tu pedido ya fue procesado por el vendedor.';
+        const rechazado = pedidoCliente && pedidoCliente.estado === 'rechazado';
+        countdownEl.textContent = rechazado ? 'NO DISPONIBLE' : '¡ATENDIDO!';
+        countdownEl.style.color = rechazado ? 'var(--red)' : 'var(--green)';
+        noteEl.textContent = rechazado ? 'El vendedor no pudo aceptar tu pedido.' : 'Tu pedido ya fue procesado por el vendedor.';
         alertEl.classList.add('hidden');
         return;
       }
@@ -2275,8 +2275,8 @@
     }
 
     renderAll();
-    pullInitialStateFromCloud();
-    subscribeToCloudRealtime();
+    refrescarCliente();
+    setInterval(() => { if (activeRole === 'client') refrescarCliente(); }, 4000);
   </script>
 
   <script>
